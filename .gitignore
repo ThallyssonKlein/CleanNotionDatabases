@@ -1,0 +1,11 @@
+# Environment / secrets
+.env
+.env.local
+
+# Compiled binaries
+cleannotiondb
+/cleannotiondatabases
+*.exe
+
+# Go build/test artifacts
+*.out
