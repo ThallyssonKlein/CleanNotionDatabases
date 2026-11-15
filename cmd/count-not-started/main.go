@@ -36,9 +36,10 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -47,6 +48,14 @@ const (
 	queryPageSize  = 100 // max allowed by the query endpoint
 	maxRetries     = 6
 	requestTimeout = 30 * time.Second
+
+	// Notion allows an average of ~3 requests/second per integration; this is the
+	// default for -rate and the fallback for invalid values.
+	notionRequestsPerSecond = 3
+	// Burst of 1 keeps requests evenly spaced (no initial spike).
+	notionBurst = 1
+	// Total time budget for a single logical request, retries and backoff included.
+	maxRequestDuration = 5 * time.Minute
 
 	// Target database (the "Task Status" board). Overridable via flag/env.
 	defaultDatabaseID = "259bca5d3ca880bb8d81edd6fe1127c5"
@@ -97,12 +106,12 @@ func parseFlags() config {
 	flag.StringVar(&cfg.database, "database", envOr("NOTION_DATABASE_ID", defaultDatabaseID), "Notion database ID")
 	flag.StringVar(&cfg.property, "property", defaultProperty, "status property to match")
 	flag.StringVar(&cfg.status, "status", defaultStatus, "status value to count")
-	flag.Float64Var(&cfg.rate, "rate", 3, "max requests per second")
+	flag.Float64Var(&cfg.rate, "rate", notionRequestsPerSecond, "max requests per second")
 	flag.BoolVar(&cfg.list, "list", false, "also log each matching item's title")
 	flag.Parse()
 
 	if cfg.rate <= 0 {
-		cfg.rate = 3
+		cfg.rate = notionRequestsPerSecond
 	}
 	return cfg
 }
@@ -181,7 +190,7 @@ func run(ctx context.Context, client *notionClient, cfg config, logger *slog.Log
 type notionClient struct {
 	token   string
 	http    *http.Client
-	limiter *rateLimiter
+	limiter *rate.Limiter
 	logger  *slog.Logger
 }
 
@@ -189,7 +198,7 @@ func newNotionClient(token string, ratePerSec float64, logger *slog.Logger) *not
 	return &notionClient{
 		token:   token,
 		http:    &http.Client{Timeout: requestTimeout},
-		limiter: newRateLimiter(ratePerSec),
+		limiter: rate.NewLimiter(rate.Limit(ratePerSec), notionBurst),
 		logger:  logger,
 	}
 }
@@ -197,14 +206,17 @@ func newNotionClient(token string, ratePerSec float64, logger *slog.Logger) *not
 // do performs an HTTP request against the Notion API with rate limiting, Retry-After
 // handling on 429/529, and exponential backoff with jitter for transient errors.
 func (c *notionClient) do(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, maxRequestDuration)
+	defer cancel()
+
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
 			c.logger.Warn("retrying request", "method", method, "path", path, "attempt", attempt, "last_error", lastErr)
 		}
 
-		if err := c.limiter.wait(ctx); err != nil {
-			return nil, err
+		if err := c.limiter.Wait(ctx); err != nil {
+			return nil, fmt.Errorf("waiting for rate limit: %w", err)
 		}
 
 		req, err := http.NewRequestWithContext(ctx, method, notionAPIBase+path, bytes.NewReader(body))
@@ -262,44 +274,6 @@ func (c *notionClient) do(ctx context.Context, method, path string, body []byte)
 		}
 	}
 	return nil, fmt.Errorf("exhausted %d retries: %w", maxRetries, lastErr)
-}
-
-// ---------------------------------------------------------------------------
-// Rate limiter: shared token bucket refilled at a steady rate.
-// ---------------------------------------------------------------------------
-
-type rateLimiter struct {
-	interval time.Duration
-	mu       sync.Mutex
-	next     time.Time
-}
-
-func newRateLimiter(ratePerSec float64) *rateLimiter {
-	return &rateLimiter{interval: time.Duration(float64(time.Second) / ratePerSec), next: time.Now()}
-}
-
-func (r *rateLimiter) wait(ctx context.Context) error {
-	r.mu.Lock()
-	now := time.Now()
-	if r.next.Before(now) {
-		r.next = now
-	}
-	waitUntil := r.next
-	r.next = r.next.Add(r.interval)
-	r.mu.Unlock()
-
-	d := time.Until(waitUntil)
-	if d <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 // ---------------------------------------------------------------------------

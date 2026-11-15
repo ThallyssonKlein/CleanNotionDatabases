@@ -40,10 +40,12 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -52,6 +54,18 @@ const (
 	queryPageSize  = 100 // max allowed by the query endpoint
 	maxRetries     = 6
 	requestTimeout = 30 * time.Second
+
+	// Notion allows an average of ~3 requests/second per integration; this is the
+	// default for -rate and the fallback for invalid values.
+	notionRequestsPerSecond = 3
+	// Burst of 1 keeps requests evenly spaced (no initial spike).
+	notionBurst = 1
+	// Total time budget for a single logical request, retries and backoff included.
+	maxRequestDuration = 5 * time.Minute
+	// Worker pool size: default for -workers and its upper bound. Throughput is still
+	// capped by the shared rate limiter, so more workers never help beyond this.
+	defaultWorkers = 3
+	maxWorkers     = 16
 )
 
 func main() {
@@ -98,8 +112,8 @@ func parseFlags() config {
 	var cfg config
 	flag.StringVar(&cfg.token, "token", os.Getenv("NOTION_TOKEN"), "Notion integration token (env NOTION_TOKEN)")
 	flag.StringVar(&cfg.database, "database", os.Getenv("NOTION_DATABASE_ID"), "Notion database ID (env NOTION_DATABASE_ID)")
-	flag.IntVar(&cfg.workers, "workers", 3, "number of concurrent delete workers")
-	flag.Float64Var(&cfg.rate, "rate", 3, "max requests per second shared across all workers")
+	flag.IntVar(&cfg.workers, "workers", defaultWorkers, "number of concurrent delete workers")
+	flag.Float64Var(&cfg.rate, "rate", notionRequestsPerSecond, "max requests per second shared across all workers")
 	flag.BoolVar(&cfg.dryRun, "dry-run", false, "list what would be deleted without deleting anything")
 	flag.BoolVar(&cfg.yes, "yes", false, "skip the interactive confirmation prompt")
 	flag.Parse()
@@ -107,8 +121,11 @@ func parseFlags() config {
 	if cfg.workers < 1 {
 		cfg.workers = 1
 	}
+	if cfg.workers > maxWorkers {
+		cfg.workers = maxWorkers
+	}
 	if cfg.rate <= 0 {
-		cfg.rate = 3
+		cfg.rate = notionRequestsPerSecond
 	}
 	return cfg
 }
@@ -119,13 +136,23 @@ func run(ctx context.Context, client *notionClient, cfg config, logger *slog.Log
 	logger.Info("starting", "database", cfg.database, "workers", cfg.workers,
 		"rate_per_sec", cfg.rate, "dry_run", cfg.dryRun)
 
+	// Ask before touching anything, so an abort leaves no goroutines behind.
+	if !cfg.dryRun && !cfg.yes {
+		if err := confirm(cfg.database); err != nil {
+			return context.Canceled
+		}
+	}
+
+	// Producer and workers share one errgroup: the first fatal error cancels gctx and
+	// every goroutine unwinds; g.Wait() joins them all.
+	g, gctx := errgroup.WithContext(ctx)
+
 	// Producer: stream page IDs from the paginated query endpoint into a channel so
 	// deletion can begin before the whole database has been enumerated.
 	pages := make(chan pageRef, queryPageSize)
-	producerErr := make(chan error, 1)
-	go func() {
-		producerErr <- client.streamPages(ctx, cfg.database, pages)
-	}()
+	g.Go(func() error {
+		return client.streamPages(gctx, cfg.database, pages)
+	})
 
 	if cfg.dryRun {
 		var count int
@@ -133,38 +160,25 @@ func run(ctx context.Context, client *notionClient, cfg config, logger *slog.Log
 			count++
 			logger.Info("would delete", "index", count, "page_id", p.id, "title", p.title)
 		}
-		if err := <-producerErr; err != nil {
+		if err := g.Wait(); err != nil {
 			return err
 		}
 		logger.Info("dry-run complete", "total", count, "elapsed", time.Since(start).Round(time.Millisecond))
 		return nil
 	}
 
-	if !cfg.yes {
-		if err := confirm(cfg.database); err != nil {
-			// Drain so the producer goroutine can exit.
-			stop := context.Canceled
-			for range pages {
-			}
-			<-producerErr
-			return stop
-		}
-	}
-
 	var (
 		deleted atomic.Int64
 		failed  atomic.Int64
-		wg      sync.WaitGroup
 	)
 	for i := 0; i < cfg.workers; i++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
+		workerID := i
+		g.Go(func() error {
 			for p := range pages {
-				if ctx.Err() != nil {
-					return
+				if gctx.Err() != nil {
+					return nil
 				}
-				if err := client.deletePage(ctx, p.id); err != nil {
+				if err := client.deletePage(gctx, p.id); err != nil {
 					failed.Add(1)
 					logger.Error("delete failed", "worker", workerID, "page_id", p.id, "title", p.title, "error", err)
 					continue
@@ -172,19 +186,20 @@ func run(ctx context.Context, client *notionClient, cfg config, logger *slog.Log
 				n := deleted.Add(1)
 				logger.Info("deleted", "worker", workerID, "page_id", p.id, "title", p.title, "total_deleted", n)
 			}
-		}(i)
+			return nil
+		})
 	}
-	wg.Wait()
-
-	perr := <-producerErr
+	// Workers log and count per-item failures instead of returning them, so only a
+	// producer (query) error or cancellation surfaces here.
+	waitErr := g.Wait()
 
 	logger.Info("finished",
 		"deleted", deleted.Load(),
 		"failed", failed.Load(),
 		"elapsed", time.Since(start).Round(time.Millisecond))
 
-	if perr != nil && !errors.Is(perr, context.Canceled) {
-		return fmt.Errorf("querying database: %w", perr)
+	if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
+		return fmt.Errorf("querying database: %w", waitErr)
 	}
 	if f := failed.Load(); f > 0 {
 		return fmt.Errorf("%d page(s) failed to delete", f)
@@ -215,7 +230,7 @@ type pageRef struct {
 type notionClient struct {
 	token   string
 	http    *http.Client
-	limiter *rateLimiter
+	limiter *rate.Limiter
 	logger  *slog.Logger
 }
 
@@ -223,7 +238,7 @@ func newNotionClient(token string, ratePerSec float64, logger *slog.Logger) *not
 	return &notionClient{
 		token:   token,
 		http:    &http.Client{Timeout: requestTimeout},
-		limiter: newRateLimiter(ratePerSec),
+		limiter: rate.NewLimiter(rate.Limit(ratePerSec), notionBurst),
 		logger:  logger,
 	}
 }
@@ -293,6 +308,9 @@ func (c *notionClient) deletePage(ctx context.Context, pageID string) error {
 // respecting Retry-After on 429/529, and retrying transient errors with exponential
 // backoff and jitter.
 func (c *notionClient) do(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, maxRequestDuration)
+	defer cancel()
+
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
@@ -301,8 +319,8 @@ func (c *notionClient) do(ctx context.Context, method, path string, body []byte)
 		}
 
 		// Respect the global rate limit before every attempt.
-		if err := c.limiter.wait(ctx); err != nil {
-			return nil, err
+		if err := c.limiter.Wait(ctx); err != nil {
+			return nil, fmt.Errorf("waiting for rate limit: %w", err)
 		}
 
 		req, err := http.NewRequestWithContext(ctx, method, notionAPIBase+path, bytes.NewReader(body))
@@ -362,48 +380,6 @@ func (c *notionClient) do(ctx context.Context, method, path string, body []byte)
 		}
 	}
 	return nil, fmt.Errorf("exhausted %d retries: %w", maxRetries, lastErr)
-}
-
-// ---------------------------------------------------------------------------
-// Rate limiter: token bucket refilled at a steady rate, shared by all workers.
-// ---------------------------------------------------------------------------
-
-type rateLimiter struct {
-	interval time.Duration
-	mu       sync.Mutex
-	next     time.Time
-}
-
-func newRateLimiter(ratePerSec float64) *rateLimiter {
-	return &rateLimiter{
-		interval: time.Duration(float64(time.Second) / ratePerSec),
-		next:     time.Now(),
-	}
-}
-
-// wait blocks until the caller is allowed to make a request, or ctx is done.
-func (r *rateLimiter) wait(ctx context.Context) error {
-	r.mu.Lock()
-	now := time.Now()
-	if r.next.Before(now) {
-		r.next = now
-	}
-	waitUntil := r.next
-	r.next = r.next.Add(r.interval)
-	r.mu.Unlock()
-
-	d := time.Until(waitUntil)
-	if d <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 // ---------------------------------------------------------------------------
