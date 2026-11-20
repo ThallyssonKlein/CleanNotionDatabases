@@ -1,93 +1,93 @@
 # CleanNotionDatabases
 
-Script em Go que **deleta (arquiva) todos os itens de uma database do Notion**.
+A Go script that **deletes (archives) every item of a Notion database**.
 
-O Notion não possui endpoint de exclusão em massa: cada página é arquivada
-individualmente via `PATCH /v1/pages/{id}` com `{"archived": true}`. As páginas são
-descobertas paginando `POST /v1/databases/{id}/query`. Arquivar é a forma de "deletar"
-do Notion — os itens podem ser restaurados manualmente da lixeira.
+Notion has no bulk-delete endpoint: each page is archived individually via
+`PATCH /v1/pages/{id}` with `{"archived": true}`. Pages are discovered by paginating
+`POST /v1/databases/{id}/query`. Archiving is Notion's form of "deleting" — items can be
+restored manually from the trash.
 
-## Recursos
+## Features
 
-- **Respeita os limites da API** — limitador de taxa global (token bucket) em ~3 req/s
-  compartilhado por todos os workers.
-- **Backoff + Retry-After** — trata `429`/`529` respeitando o header `Retry-After`, com
-  backoff exponencial e jitter; também repete erros `5xx` e de rede.
-- **Paralelismo** — pool de workers deleta em paralelo enquanto a listagem ainda está em
-  andamento (produtor/consumidor via channels). A vazão total continua limitada pelo
-  rate limiter.
-- **Logs estruturados** de todo o processo (`log/slog`).
-- **Modo dry-run** e **confirmação interativa** para segurança.
-- **Sem dependências externas** (somente stdlib).
+- **Respects API limits** — a global rate limiter (token bucket) at ~3 req/s shared by all
+  workers.
+- **Backoff + Retry-After** — handles `429`/`529` by honoring the `Retry-After` header, with
+  exponential backoff and jitter; it also retries `5xx` and network errors.
+- **Parallelism** — a worker pool deletes in parallel while listing is still in progress
+  (producer/consumer over channels). Total throughput is still capped by the rate limiter.
+- **Structured logs** for the whole process (`log/slog`).
+- **Dry-run mode** and **interactive confirmation** for safety.
+- **Minimal dependencies** (standard library plus `golang.org/x/sync` and
+  `golang.org/x/time`).
 
-## Pré-requisitos
+## Prerequisites
 
-1. Criar uma integração interna em https://www.notion.so/my-integrations e copiar o token.
-2. Compartilhar a database alvo com a integração (menu `•••` → *Connections* → sua integração).
-3. Obter o **Database ID** (os 32 caracteres na URL da database).
+1. Create an internal integration at https://www.notion.so/my-integrations and copy the token.
+2. Share the target database with the integration (`•••` menu → *Connections* → your integration).
+3. Get the **Database ID** (the 32 characters in the database URL).
 
-## Uso
+## Usage
 
 ```bash
 export NOTION_TOKEN="secret_xxx"
 export NOTION_DATABASE_ID="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
-# 1. Prévia — lista o que seria deletado, sem deletar nada:
+# 1. Preview — lists what would be deleted, without deleting anything:
 go run . -dry-run
 
-# 2. Deleta de verdade (pede confirmação "yes"):
+# 2. Delete for real (asks for a "yes" confirmation):
 go run .
 
-# Sem prompt (ex.: em automação):
+# No prompt (e.g. in automation):
 go run . -yes
 
-# Ajustar concorrência e taxa:
+# Tune concurrency and rate:
 go run . -workers 4 -rate 3
 ```
 
 ### Flags
 
-| Flag         | Padrão | Descrição                                             |
-|--------------|--------|-------------------------------------------------------|
-| `-token`     | `$NOTION_TOKEN`       | Token da integração do Notion          |
-| `-database`  | `$NOTION_DATABASE_ID` | ID da database                         |
-| `-workers`   | `3`    | Nº de workers concorrentes de deleção                 |
-| `-rate`      | `3`    | Máximo de requisições por segundo (global)            |
-| `-dry-run`   | `false`| Apenas lista, não deleta                              |
-| `-yes`       | `false`| Pula a confirmação interativa                         |
+| Flag         | Default               | Description                                   |
+|--------------|-----------------------|-----------------------------------------------|
+| `-token`     | `$NOTION_TOKEN`       | Notion integration token                      |
+| `-database`  | `$NOTION_DATABASE_ID` | Database ID                                   |
+| `-workers`   | `3`                   | Number of concurrent delete workers           |
+| `-rate`      | `3`                   | Max requests per second (global)              |
+| `-dry-run`   | `false`               | Only list, don't delete                       |
+| `-yes`       | `false`               | Skip the interactive confirmation             |
 
-## Variante: `tarefas-ai` (database "Tarefas AI Database")
+## Variant: `tarefas-ai` ("Tarefas AI Database")
 
-Cópia especializada em `cmd/tarefas-ai/` que age **somente** na database
-**Tarefas AI Database** e deleta **apenas os itens onde o campo `Event Id` não é vazio**.
+A specialized copy in `cmd/tarefas-ai/` that acts **only** on the
+**Tarefas AI Database** and deletes **only the items whose `Event Id` field is not empty**.
 
-- Database ID já vem por padrão (`2a2bca5d3ca880eeab9eddc4d56a7e5e`), mas pode ser
-  sobrescrito por `-database` / `NOTION_DATABASE_ID`.
-- O filtro é aplicado **no lado do servidor** (`Event Id` é rich_text →
-  `is_not_empty`), então itens vazios nunca são buscados nem deletados.
-- Campo verificável via flag `-property` (padrão `"Event Id"`).
+- The database ID is built in (`2a2bca5d3ca880eeab9eddc4d56a7e5e`), but can be
+  overridden with `-database` / `NOTION_DATABASE_ID`.
+- The filter is applied **server-side** (`Event Id` is rich_text →
+  `is_not_empty`), so empty items are never fetched or deleted.
+- The property is configurable via the `-property` flag (default `"Event Id"`).
 
 ```bash
-# Prévia — lista só os itens com Event Id preenchido:
+# Preview — lists only the items with Event Id filled in:
 go run ./cmd/tarefas-ai -dry-run
 
-# Deleta de verdade (pede confirmação):
+# Delete for real (asks for confirmation):
 go run ./cmd/tarefas-ai
 ```
 
 ## Build
 
 ```bash
-# ferramenta genérica
+# generic tool
 go build -o cleannotiondb .
 ./cleannotiondb -dry-run
 
-# variante Tarefas AI
+# Tarefas AI variant
 go build -o tarefas-ai ./cmd/tarefas-ai
 ./tarefas-ai -dry-run
 ```
 
-## Observações
+## Notes
 
-- Arquivar não apaga permanentemente; os itens ficam na lixeira da database.
-- `Ctrl-C` cancela graciosamente as requisições em andamento.
+- Archiving does not delete permanently; items stay in the database's trash.
+- `Ctrl-C` gracefully cancels in-flight requests.
